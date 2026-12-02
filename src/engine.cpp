@@ -747,9 +747,10 @@ void InklingEngine::rewind_pos_for_bench(int32_t target_pos) {
     HIP_CHECK(hipStreamSynchronize(stream_));
 }
 
-bool InklingEngine::save_slot0_checkpoint(Slot0Checkpoint & out) const {
-    const int32_t pos = slot_pos_[0];
-    if (pos <= 0 || cur_pos_ != pos) return false;
+bool InklingEngine::save_slot_checkpoint(int slot, SlotCheckpoint & out) const {
+    if (slot < 0 || slot >= cfg_.n_slots) return false;
+    const int32_t pos = slot_pos_[slot];
+    if (pos <= 0 || pos > cfg_.max_ctx || (slot == 0 && cur_pos_ != pos)) return false;
 
     const size_t qs_bytes_per_head = (cfg_.kv_type == KV_Q8_0) ? (size_t)HEAD_DIM : (size_t)(HEAD_DIM / 2);
     const size_t d_halves_per_head = (cfg_.kv_type == KV_Q4_1) ? (size_t)(HEAD_DIM / 16) : (size_t)(HEAD_DIM / 32);
@@ -769,7 +770,7 @@ bool InklingEngine::save_slot0_checkpoint(Slot0Checkpoint & out) const {
     size_t swa_off = 0;
     for (int s = 0; s < N_LAYER_SLOTS; ++s) {
         if (is_swa_slot(s)) {
-            const KVCacheSlot & kv = kv_slots_[s];
+            const KVCacheSlot kv = slot_kv_view(slot, s);
             uint8_t * dst = out.swa_blob.data() + swa_off;
             HIP_CHECK(hipMemcpyAsync(dst, kv.k_qs, qs_bytes, hipMemcpyDeviceToHost, stream_));
             dst += qs_bytes;
@@ -783,7 +784,7 @@ bool InklingEngine::save_slot0_checkpoint(Slot0Checkpoint & out) const {
             swa_off += per_swa;
         }
         HIP_CHECK(hipMemcpyAsync(out.sconv_blob.data() + (size_t)s * sconv_elems,
-                                 sconv_slots_[s].hist,
+                                 slot_sconv_hist(slot, s),
                                  sconv_elems * sizeof(float),
                                  hipMemcpyDeviceToHost, stream_));
     }
@@ -794,12 +795,18 @@ bool InklingEngine::save_slot0_checkpoint(Slot0Checkpoint & out) const {
     return true;
 }
 
-bool InklingEngine::restore_slot0_checkpoint(const Slot0Checkpoint & ckpt) {
-    if (ckpt.pos <= 0 || ckpt.swa_cap != cfg_.swa_cap || ckpt.kv_type != cfg_.kv_type) {
+bool InklingEngine::save_slot0_checkpoint(Slot0Checkpoint & out) const {
+    return save_slot_checkpoint(0, out);
+}
+
+bool InklingEngine::restore_slot_checkpoint(int slot, const SlotCheckpoint & ckpt) {
+    if (slot < 0 || slot >= cfg_.n_slots) return false;
+    if (ckpt.pos <= 0 || ckpt.pos > cfg_.max_ctx ||
+        ckpt.swa_cap != cfg_.swa_cap || ckpt.kv_type != cfg_.kv_type) {
         return false;
     }
-    const int32_t old_pos = slot_pos_[0];
-    if (old_pos < ckpt.pos || cur_pos_ != old_pos) {
+    const int32_t old_pos = slot_pos_[slot];
+    if (old_pos < ckpt.pos || (slot == 0 && cur_pos_ != old_pos)) {
         return false;
     }
 
@@ -828,7 +835,7 @@ bool InklingEngine::restore_slot0_checkpoint(const Slot0Checkpoint & ckpt) {
     size_t swa_off = 0;
     for (int s = 0; s < N_LAYER_SLOTS; ++s) {
         if (is_swa_slot(s)) {
-            const KVCacheSlot & kv = kv_slots_[s];
+            const KVCacheSlot kv = slot_kv_view(slot, s);
             const uint8_t * src = ckpt.swa_blob.data() + swa_off;
             HIP_CHECK(hipMemcpyAsync(kv.k_qs, src, qs_bytes, hipMemcpyHostToDevice, stream_));
             src += qs_bytes;
@@ -841,25 +848,30 @@ bool InklingEngine::restore_slot0_checkpoint(const Slot0Checkpoint & ckpt) {
             HIP_CHECK(hipMemcpyAsync(kv.k_pos, src, kpos_bytes, hipMemcpyHostToDevice, stream_));
             swa_off += per_swa;
         } else {
+            const KVCacheSlot kv = slot_kv_view(slot, s);
             if (clear_n > 0) {
-                HIP_CHECK(hipMemsetAsync(kv_slots_[s].k_pos + ckpt.pos, 0xFF,
+                HIP_CHECK(hipMemsetAsync(kv.k_pos + ckpt.pos, 0xFF,
                                          (size_t)clear_n * sizeof(int32_t), stream_));
             }
             if (fix_boundary_page) {
                 launch_kv_update_page_minmax_prefill(
-                    kv_slots_[s], sparse_meta_[s],
+                    kv, slot_sparse_meta_view(slot, s),
                     boundary_page_start, boundary_page_len, stream_);
             }
         }
-        HIP_CHECK(hipMemcpyAsync(sconv_slots_[s].hist,
+        HIP_CHECK(hipMemcpyAsync(slot_sconv_hist(slot, s),
                                  ckpt.sconv_blob.data() + (size_t)s * sconv_elems,
                                  sconv_elems * sizeof(float),
                                  hipMemcpyHostToDevice, stream_));
     }
     HIP_CHECK(hipStreamSynchronize(stream_));
-    cur_pos_ = ckpt.pos;
-    slot_pos_[0] = ckpt.pos;
+    slot_pos_[slot] = ckpt.pos;
+    if (slot == 0) cur_pos_ = ckpt.pos;
     return true;
+}
+
+bool InklingEngine::restore_slot0_checkpoint(const Slot0Checkpoint & ckpt) {
+    return restore_slot_checkpoint(0, ckpt);
 }
 
 void InklingEngine::record_layer(

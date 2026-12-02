@@ -2,6 +2,7 @@
 #include "server_ui.hpp"
 #include "nib_logo.hpp"
 #include "kernels_mtp_verify.h"
+#include "prefix_cache.hpp"
 
 #include <hip/hip_runtime.h>
 
@@ -1088,7 +1089,9 @@ static bool build_inkling_chat_segments(
         std::vector<PromptSegment> & segs,
         bool & has_images,
         bool & primed_text,
+        int & last_message_start,
         std::string & err) {
+    last_message_start = -1;
     const JsonVal * msgs = req_json.get("messages");
     if (!msgs || !msgs->is_arr() || msgs->arr.empty()) {
         err = "Missing or empty 'messages' array";
@@ -1212,6 +1215,11 @@ static bool build_inkling_chat_segments(
         if (!effort_emitted && role != "system") {
             emit_effort_block();
             effort_emitted = true;
+        }
+        // Text-only requests use this token offset as a reusable boundary.
+        last_message_start = 0;
+        for (const auto & seg : segs) {
+            if (!seg.is_image) last_message_start += (int)seg.toks.size();
         }
         std::string name = m.get_str("name");
         std::string role_name;
@@ -1427,6 +1435,7 @@ struct StreamJob {
     SampleParams sp;
     std::mt19937_64 rng;
     std::vector<int32_t> prompt_toks;       // populated for text-only
+    int last_message_start = -1;       // text-only: token offset of the last message
     std::vector<PromptSegment> segs;        // populated for multimodal
     std::chrono::steady_clock::time_point t_enqueued;
 
@@ -2215,6 +2224,9 @@ private:
         slot_cached_toks_[c].clear();
         slot_cache_valid_[c] = false;
         slot_cache_span_[c] = 0;
+        // A boundary checkpoint belongs to this slot's cached prefix.
+        slot_boundary_ckpt_valid_[c] = false;
+        slot_boundary_ckpt_[c] = InklingEngine::SlotCheckpoint{};
     }
 
     void clear_slot0_checkpoint() {
@@ -2332,12 +2344,24 @@ private:
     //   multimodal candidate : prologue segments must match one-to-one (text ids exact, images by
     //                          128-bit hash), then slot_cached_toks_ must be a prefix of the
     //                          remaining text. Read-only (call apply_mm_prefix_ntokens on commit).
-    int match_slot_prefix(int c, const StreamJob & cand, int * resume_seg, int * resume_off) const {
+    int match_slot_prefix(int c, const StreamJob & cand, int * resume_seg, int * resume_off,
+                          bool *use_boundary_checkpoint = nullptr) const {
         *resume_seg = 0;
         *resume_off = 0;
         if (!slot_cache_valid_[c]) return 0;
         const int64_t total = slot_cached_total(c);
         if (total <= 0 || (int64_t)eng_.slot_pos(c) != total) return 0;
+        // Text-only turns can reuse a checkpoint at the last-message boundary.
+        if (!cand.has_images && slot_mm_prologue_[c].empty()) {
+            auto plan = nib::plan_text_prefix_reuse(
+                slot_cached_toks_[c], cand.prompt_toks,
+                slot_boundary_ckpt_valid_[c] ? slot_boundary_ckpt_[c].pos : 0,
+                slot_boundary_ckpt_valid_[c], 2048);
+            if (plan.cached_tokens > 0) {
+                if (use_boundary_checkpoint) *use_boundary_checkpoint = plan.restore_checkpoint;
+                return (int)plan.cached_tokens;
+            }
+        }
         return match_prefix_against(slot_mm_prologue_[c], slot_cached_toks_[c], total,
                                     cand, resume_seg, resume_off);
     }
@@ -2546,6 +2570,7 @@ private:
             int chosen_span = 1;
             bool chosen_prefix_hit = false;
             bool chosen_ckpt_rollback = false;
+            bool chosen_boundary_rollback = false;
             int chosen_prefix_len = 0;
             int chosen_resume_seg = 0;
             int chosen_resume_off = 0;
@@ -2608,6 +2633,7 @@ private:
                     int best_hit_seg  = 0;
                     int best_hit_off  = 0;
                     bool best_hit_ckpt = false;
+                    bool best_hit_boundary = false;
                     int best_free_slot = -1;
                     int64_t best_free_score = INT64_MIN;
 
@@ -2628,7 +2654,8 @@ private:
                         // segments [c, c + hit_span) to be free and claim them atomically.
                         {
                             int rseg = 0, roff = 0;
-                            const int plen = match_slot_prefix(c, *cand, &rseg, &roff);
+                            bool boundary_hit = false;
+                            const int plen = match_slot_prefix(c, *cand, &rseg, &roff, &boundary_hit);
                             if (plen > 0) {
                                 const int hit_span = std::max(min_span, std::max(1, slot_cache_span_[c]));
                                 bool hit_span_ok = (c + hit_span <= n_slots);
@@ -2649,8 +2676,9 @@ private:
                                     best_hit_seg  = rseg;
                                     best_hit_off  = roff;
                                     best_hit_ckpt = false;
+                                    best_hit_boundary = boundary_hit;
                                 }
-                            } else if (c == 0) {
+                            } if (c == 0) {
                                 // Fallback: exact match against slot 0's prompt-end checkpoint
                                 // (text or multimodal — recovers from 1-token BPE/JSON drift or
                                 // branching turns without cold-prefilling history or re-running ViT).
@@ -2673,6 +2701,7 @@ private:
                                         best_hit_seg  = crseg;
                                         best_hit_off  = croff;
                                         best_hit_ckpt = true;
+                                        best_hit_boundary = false;
                                     }
                                 }
                             }
@@ -2758,6 +2787,7 @@ private:
                         chosen_span = best_hit_span;
                         chosen_prefix_hit = true;
                         chosen_ckpt_rollback = best_hit_ckpt;
+                        chosen_boundary_rollback = best_hit_boundary;
                         chosen_prefix_len = best_hit_len;
                         chosen_resume_seg = best_hit_seg;
                         chosen_resume_off = best_hit_off;
@@ -2863,7 +2893,28 @@ private:
 
                 if (chosen_prefix_hit) {
                     bool hit_ok = true;
-                    if (chosen_ckpt_rollback) {
+                    if (chosen_boundary_rollback) {
+                        const int32_t old_pos = eng_.slot_pos(chosen_slot);
+                        auto t_rb0 = std::chrono::steady_clock::now();
+                        hit_ok = eng_.restore_slot_checkpoint(chosen_slot, slot_boundary_ckpt_[chosen_slot]);
+                        if (hit_ok) {
+                            if (chosen_slot == 0 && drafter_ != nullptr) {
+                                drafter_->reset();
+                                drafter_in_sync_ = true;
+                            }
+                            slot_mm_prologue_[chosen_slot].clear();
+                            slot_cached_toks_[chosen_slot].resize(chosen_prefix_len);
+                            slot_cache_valid_[chosen_slot] = true;
+                            update_cache_span(chosen_slot);
+                            const double rb_ms = std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - t_rb0).count();
+                            char buf[192];
+                            std::snprintf(buf, sizeof(buf),
+                                          "Slot s%d boundary checkpoint hit: rewound %d -> %d tok in %.1f ms",
+                                          chosen_slot, old_pos, chosen_prefix_len, rb_ms);
+                            add_log("INFO", buf);
+                        }
+                    } else if (chosen_ckpt_rollback) {
                         const int32_t old_pos = eng_.slot_pos(0);
                         auto t_rb0 = std::chrono::steady_clock::now();
                         hit_ok = eng_.restore_slot0_checkpoint(slot0_ckpt_eng_);
@@ -2923,7 +2974,28 @@ private:
                 next_job->live_prompt_toks.store(next_job->est_prompt_toks, std::memory_order_relaxed);
                 if (chosen_prefix_hit) {
                     bool hit_ok = true;
-                    if (chosen_ckpt_rollback) {
+                    if (chosen_boundary_rollback) {
+                        const int32_t old_pos = eng_.slot_pos(chosen_slot);
+                        auto t_rb0 = std::chrono::steady_clock::now();
+                        hit_ok = eng_.restore_slot_checkpoint(chosen_slot, slot_boundary_ckpt_[chosen_slot]);
+                        if (hit_ok) {
+                            if (chosen_slot == 0 && drafter_ != nullptr) {
+                                drafter_->reset();
+                                drafter_in_sync_ = true;
+                            }
+                            slot_mm_prologue_[chosen_slot].clear();
+                            slot_cached_toks_[chosen_slot].resize(chosen_prefix_len);
+                            slot_cache_valid_[chosen_slot] = true;
+                            update_cache_span(chosen_slot);
+                            const double rb_ms = std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - t_rb0).count();
+                            char buf[192];
+                            std::snprintf(buf, sizeof(buf),
+                                          "Slot s%d boundary checkpoint hit: rewound %d -> %d tok in %.1f ms",
+                                          chosen_slot, old_pos, chosen_prefix_len, rb_ms);
+                            add_log("INFO", buf);
+                        }
+                    } else if (chosen_ckpt_rollback) {
                         const int32_t old_pos = eng_.slot_pos(0);
                         auto t_rb0 = std::chrono::steady_clock::now();
                         hit_ok = eng_.restore_slot0_checkpoint(slot0_ckpt_eng_);
@@ -3011,7 +3083,12 @@ private:
         if (!job->has_images) {
             const int total = (int)job->prompt_toks.size();
             const int rem = total - job->prefill_offset;
-            const int chunk = std::min(eng_.prefill_ubatch(), rem);
+            int chunk = std::min(eng_.prefill_ubatch(), rem);
+            // Stop exactly at the last-message boundary so it can become a checkpoint.
+            if (job->last_message_start > job->prefill_offset &&
+                job->last_message_start <= total) {
+                chunk = std::min(chunk, job->last_message_start - job->prefill_offset);
+            }
             const bool is_last = (job->prefill_offset + chunk == total);
             const int32_t needed_pos = eng_.slot_pos(c) + chunk;
             if (needed_pos > span_ctx_limit(c, job->span)) {
@@ -3039,6 +3116,13 @@ private:
                                         job->prompt_toks.begin() + job->prefill_offset,
                                         job->prompt_toks.begin() + job->prefill_offset + chunk);
             job->prefill_offset += chunk;
+            // Save a host-RAM checkpoint at the start of the last message.
+            if (job->prefill_offset == job->last_message_start &&
+                job->last_message_start >= 2048) {
+                if (eng_.save_slot_checkpoint(c, slot_boundary_ckpt_[c])) {
+                    slot_boundary_ckpt_valid_[c] = true;
+                }
+            }
 
             if (is_last) {
                 slot_cache_valid_[c] = true;
@@ -3781,9 +3865,10 @@ private:
         std::vector<PromptSegment> segs;
         bool has_images = false;
         bool primed_text = false;
+        int last_message_start = -1;
         std::string err;
         if (is_chat) {
-            if (!build_inkling_chat_segments(j, bpe_, segs, has_images, primed_text, err)) {
+            if (!build_inkling_chat_segments(j, bpe_, segs, has_images, primed_text, last_message_start, err)) {
                 send_http_response(fd, 400, "Bad Request", "application/json",
                                    "{\"error\":{\"message\":" + json_str(err) + "}}");
                 return;
@@ -3838,6 +3923,7 @@ private:
                 return;
             }
             job->est_prompt_toks = (int)job->prompt_toks.size();
+            job->last_message_start = last_message_start;
             job->live_prompt_toks.store((int)job->prompt_toks.size(), std::memory_order_relaxed);
         } else {
             // Text segments are already pre-tokenized on the HTTP thread (exact ids; shared by
@@ -4387,6 +4473,9 @@ private:
     bool slot0_ckpt_valid_ = false;
     bool slot0_ckpt_drafter_valid_ = false;
     int  slot0_ckpt_span_ = 0;
+    // Host-RAM checkpoint at the start of the last text message.
+    InklingEngine::SlotCheckpoint slot_boundary_ckpt_[MAX_CONCURRENT_SLOTS];
+    bool slot_boundary_ckpt_valid_[MAX_CONCURRENT_SLOTS] = {};
     uint64_t slot_last_used_[MAX_CONCURRENT_SLOTS] = {};
     uint64_t sched_lru_seq_ = 0;
     uint64_t vis_encode_gen_ = 0;

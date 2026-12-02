@@ -4,6 +4,8 @@ project(nib VERSION 0.4.1 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+enable_testing()
+
 set(ROCM_PATH "/opt/rocm" CACHE PATH "ROCm installation path")
 set(HIP_COMPILER "${ROCM_PATH}/bin/hipcc" CACHE FILEPATH "HIP compiler")
 set(GPU_TARGET "gfx1100" CACHE STRING "AMD RDNA3/RDNA4 GPU target(s), semicolon-separated (gfx1100-gfx1103, gfx1200, gfx1201)")
@@ -232,3 +234,8 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_rdna_kernels.hip")
         INSTALL_RPATH "${ROCM_PATH}/lib"
     )
 endif()
+
+add_executable(nib_prefix_cache_test tests/prefix_cache_test.cpp)
+target_include_directories(nib_prefix_cache_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_compile_options(nib_prefix_cache_test PRIVATE -Wall -Wextra)
+add_test(NAME nib_prefix_cache_test COMMAND nib_prefix_cache_test)
